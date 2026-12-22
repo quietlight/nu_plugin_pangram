@@ -10,7 +10,7 @@
 //! is deliberately absent. See `api.rs` for the limits.
 
 use nu_plugin::{EngineInterface, EvaluatedCall, Plugin, SimplePluginCommand};
-use nu_protocol::{Category, Example, LabeledError, Signature, Type, Value};
+use nu_protocol::{Category, Example, LabeledError, Signature, Type, Value, record};
 
 mod api;
 
@@ -42,14 +42,23 @@ impl SimplePluginCommand for Pangram {
     }
 
     fn description(&self) -> &str {
-        "Detect AI-written text (Pangram text API)."
+        "Check whether text was written by AI, using the Pangram detection service."
     }
 
     fn extra_description(&self) -> &str {
-        "One command: `pangram check`. The plugin talks only to \
-         text.external-api.pangram.com and sends text only. What is piped in leaves \
-         the machine. The key is read from ~/.config/pangram/api_key, else \
-         $env.PANGRAM_API_KEY."
+        r#"Pangram (https://www.pangram.com) is a paid service that estimates whether text
+was written by a person or by an AI such as ChatGPT. This plugin sends it text
+and returns the verdict. There is one command:
+
+  "some text" | pangram check
+
+Run `help pangram check` for what the result means, costs and limits.
+
+Setup: put a Pangram API key in the file ~/.config/pangram/api_key. If there is
+no file, $env.PANGRAM_API_KEY is used.
+
+Privacy: the text you pipe in is sent to Pangram's servers. Nothing else is,
+and no public result page is created."#
     }
 
     fn signature(&self) -> Signature {
@@ -67,6 +76,20 @@ impl SimplePluginCommand for Pangram {
     }
 }
 
+/// The record shown in `help pangram check`.
+fn sample() -> Value {
+    Value::test_record(record! {
+        "verdict" => Value::test_string("AI"),
+        "headline" => Value::test_string("AI Generated"),
+        "confidence" => Value::test_string("High"),
+        "ai" => Value::test_float(1.0),
+        "ai_assisted" => Value::test_float(0.0),
+        "human" => Value::test_float(0.0),
+        "humanized" => Value::test_bool(false),
+        "words" => Value::test_int(79),
+    })
+}
+
 // ── pangram check ───────────────────────────────────────────────────────────
 
 pub struct Check;
@@ -79,18 +102,46 @@ impl SimplePluginCommand for Check {
     }
 
     fn description(&self) -> &str {
-        "Is piped-in text AI-written? {verdict: AI|Mixed|Human|Skipped, headline, confidence, ai, ai_assisted, human, humanized, words}."
+        "Check whether piped-in text (50 to 2000 words) was written by AI. Returns a record; `verdict` is AI, Mixed, Human or Skipped (too short)."
     }
 
     fn extra_description(&self) -> &str {
-        "Pipe in only the words the sender wrote: strip form labels, quoted replies \
-         and signatures first, since they skew the result and are billed ($0.05 per \
-         100 words). Under 50 words nothing is sent and the verdict is Skipped, which \
-         says nothing about the author. Over 2000 words is an error. \
-         ai, ai_assisted and human are fractions of the text (0-1); confidence \
-         (High, Medium, Low) is that of the least certain segment; humanized means \
-         some of it looks reworded to evade detection. The verdict is about the \
-         writing, not the sender: people also send AI-written text."
+        r#"Pipe in a string. It is sent to Pangram (https://www.pangram.com), a paid
+AI-text detector, and the answer comes back in about 3 to 5 seconds.
+
+RESULT: a record with these columns
+  verdict      AI       written by AI
+               Mixed    part AI or AI-assisted, part human
+               Human    written by a person
+               Skipped  under 50 words, so not checked: author unknown
+  headline     the verdict in Pangram's own words
+  confidence   High, Medium or Low. Pangram judges long text in segments; this
+               is its LEAST certain segment, so Low can sit beside a clear
+               verdict. Use --raw to see each segment
+  ai           share of the text that is AI-written, 0.0 to 1.0
+  ai_assisted  share written by a person with AI help, 0.0 to 1.0
+  human        share written by a person, 0.0 to 1.0
+  humanized    true if part of it seems reworded to hide that AI wrote it
+  words        number of words you piped in
+When the verdict is Skipped, the columns from confidence to humanized are empty.
+
+READING IT WELL
+  - The verdict is about the writing, not the sender. Real people use AI to
+    polish or translate messages, so AI does not mean spam or a bot.
+  - Detectors make mistakes. Treat the verdict as one signal among several.
+  - Check only the words the person wrote. Remove form labels, quoted replies
+    and signatures first: they distort the result, and you pay for them.
+
+COST AND LIMITS
+  - About US$0.05 per 100 words (December 2026). Assume every call is charged,
+    so do not check the same text twice. Skipped text is free.
+  - Over 2000 words (or 64 KiB) is an error and is not sent. To check the start:
+      $text | split row -r '\s+' | first 500 | str join ' ' | pangram check
+  - Text only: no images, files or web addresses.
+
+ERRORS
+  401  the API key is wrong          402  the Pangram account is out of credit
+  429  too many requests, wait and try again"#
     }
 
     fn signature(&self) -> Signature {
@@ -98,7 +149,7 @@ impl SimplePluginCommand for Check {
             .input_output_type(Type::String, Type::record())
             .switch(
                 "raw",
-                "Return Pangram's whole reply, with per-segment windows (Skipped is unchanged).",
+                "Return Pangram's full reply instead, including `windows`: the label and confidence of each segment.",
                 None,
             )
             .category(category())
@@ -108,12 +159,22 @@ impl SimplePluginCommand for Check {
         vec![
             Example {
                 example: "open message.txt | pangram check",
-                description: "Check one message",
+                description: "Check a message saved in a file",
+                result: Some(sample()),
+            },
+            Example {
+                example: "(open message.txt | pangram check).verdict == 'AI'",
+                description: "Get a plain true or false",
                 result: None,
             },
             Example {
-                example: "$messages | insert pangram {|m| $m.body | pangram check }",
-                description: "Check the body of each row in a table",
+                example: "$messages | insert check {|row| $row.body | pangram check }",
+                description: "Check the `body` column of every row in a table",
+                result: None,
+            },
+            Example {
+                example: "open message.txt | pangram check --raw | get windows | select label confidence word_count",
+                description: "See which parts of a long text look AI-written",
                 result: None,
             },
         ]
